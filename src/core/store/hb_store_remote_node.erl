@@ -35,11 +35,17 @@ read_request(_, _) -> {error, not_found}.
 %% `hb_cache:encode_value/1', so that the cache reads it back as the same
 %% binary. A `node' that starts with `/' is a path: the request is sent to the
 %% peer that the node's `routes' give for it.
+%%
+%% An ID is read from `/<ID>?manifest-skip'. The node executes nothing for
+%% that path, so it replies with the message and the commitments that it is
+%% stored with. Without the `manifest-skip' key, the `manifest@1.0' request
+%% hook of the node answers `/<ID>' of a manifest with the manifest's index.
+%% Any other key is read from `/~cache@1.0/read'.
 remote_read(Opts = #{ <<"node">> := Node }, Key) ->
     ?event(store_remote_node, {executing_read, {node, Node}, {key, Key}}),
     Path =
         case ?IS_ID(Key) of
-            true -> <<"/~cache@1.0/read=", (hb_util:human_id(Key))/binary>>;
+            true -> <<"/", (hb_util:human_id(Key))/binary, "?manifest-skip">>;
             false -> <<"/~cache@1.0/read">>
         end,
     Request = #{ <<"path">> => Path, <<"read">> => Key },
@@ -62,7 +68,10 @@ remote_read(Opts = #{ <<"node">> := Node }, Key) ->
             % returning the whole response to get the test-key
             Msg = without_transport_commitment(Res, Key, Opts),
             ?event(store_remote_node, {read_found, {result, Msg, response, Res}}),
-            case not ?IS_ID(Key) orelse has_id(Msg, Key, Opts) of
+            case
+                not ?IS_ID(Key) orelse
+                    hb_store_utils:has_id(Msg, Key, Opts)
+            of
                 true ->
                     maybe_cache(Opts, Msg),
                     case Key of
@@ -92,28 +101,17 @@ read(StoreOpts, #{ <<"read">> := Key }, NodeOpts) ->
         Key
     ).
 
-%% @doc Return whether a message read by an ID has that ID: its uncommitted ID,
-%% the ID of one of its commitments, or the combined ID of its commitments, as
-%% `hb_cache:write/2' links it under. Its commitments must verify, as a reply
-%% gives each one's ID as the key it is under. A binary has the ID of its data.
-has_id(Msg, ID, Opts) when is_map(Msg) ->
-    lists:member(
-        hb_util:human_id(ID),
-        [hb_message:id(Msg, none, Opts), hb_message:id(Msg, all, Opts)] ++
-            hb_maps:keys(hb_maps:get(<<"commitments">>, Msg, #{}, Opts), Opts)
-    ) andalso hb_message:verify(Msg, all, Opts);
-has_id(Bin, ID, Opts) ->
-    hb_util:human_id(ID) == hb_message:id(Bin, none, Opts).
-
 %% @doc Remove the transport commitments from the response to a read of `Key':
 %% the replying node's signature over `hashpath', and its unsigned commitment
 %% over the keys of its reply, once the keys that it does not cover are
 %% removed. If `Key' is the ID of a commitment, keep that commitment, even if
 %% it covers only `hashpath'. Remove the reply's `hashpath' with the transport
 %% commitments, unless a signed commitment covers it, or the commitment with
-%% the ID `Key' does. If no signed commitment remains, remove the
-%% `commitments' key. A reply without commitments loses its `hashpath' and
-%% `status'.
+%% the ID `Key' does. Keep the signed commitments, and the unsigned commitment
+%% with the ID `Key', unless `Key' is the unsigned ID of the message: a
+%% message that is read by its unsigned ID is returned without commitments. If
+%% no commitment remains, remove the `commitments' key. A reply without
+%% commitments loses its `hashpath' and `status'.
 without_transport_commitment(Msg = #{ <<"commitments">> := _ }, Key, Opts) ->
     ReadIDs = [hb_util:human_id(Key) || ?IS_ID(Key)],
     OwnKeys =
@@ -138,13 +136,21 @@ without_transport_commitment(Msg = #{ <<"commitments">> := _ }, Key, Opts) ->
             ),
             Opts
         ),
-    Signed =
-        hb_message:commitments(#{ <<"committer">> => '_' }, Committed, Opts),
+    Kept =
+        hb_maps:filter(
+            fun(ID, Commitment) ->
+                hb_maps:is_key(<<"committer">>, Commitment, Opts) orelse
+                    lists:member(ID, ReadIDs) andalso
+                        ID =/= hb_message:id(Committed, none, Opts)
+            end,
+            hb_maps:get(<<"commitments">>, Committed, #{}, Opts),
+            Opts
+        ),
     hb_message:without_unless_signed(
         [<<"hashpath">>] -- OwnKeys,
-        case hb_maps:size(Signed, Opts) of
+        case hb_maps:size(Kept, Opts) of
             0 -> hb_message:uncommitted(Committed, Opts);
-            _ -> Committed#{ <<"commitments">> => Signed }
+            _ -> Committed#{ <<"commitments">> => Kept }
         end,
         Opts
     );
@@ -166,7 +172,11 @@ maybe_cache(StoreOpts, Data) ->
             false ->
                 skipped;
             Store ->
-                case hb_cache:write(Data, #{ <<"store">> => Store }) of
+                case not is_blacklisted(Data, StoreOpts) andalso
+                        hb_cache:write(Data, #{ <<"store">> => Store }) of
+                    false ->
+                        ?event(store_remote_node, blacklisted_not_cached),
+                        skipped;
                     {ok, _RootPath} ->
                         ?event(store_remote_node, cached_received),
                         ok;
@@ -179,6 +189,22 @@ maybe_cache(StoreOpts, Data) ->
     catch _:_ ->
         ignored
     end.
+
+is_blacklisted(#{ <<"commitments">> := Commitments }, Opts)
+        when is_map(Commitments) ->
+    {ok, Blocked} =
+        hb_ao:raw(
+            <<"blacklist@1.0">>,
+            #{},
+            #{
+                <<"path">> => <<"query">>,
+                <<"query">> => hb_maps:keys(Commitments, Opts)
+            },
+            Opts
+        ),
+    Blocked =/= [];
+is_blacklisted(_Data, _Opts) ->
+    false.
 
 %% @doc Read local store cached value. Maintains the `Opts` for the recursive
 %% `hb_cache:read` call, but uses the `StoreOpts` as the source of the
@@ -287,6 +313,37 @@ read_test() ->
                     #{ <<"status">> => <<"pending">> },
                     #{ <<"store">> => LocalStore }
                 )
+            ),
+            #{ <<"store">> => RemoteStore }
+        )
+    ),
+    % An unsigned ANS-104 item is read by the ID of its `ans104@1.0'
+    % commitment, and keeps that commitment. The item has the commitment
+    % because its `Test-Key' tag is not lowercase.
+    Item =
+        hb_message:convert(
+            ar_bundles:new_item(
+                <<>>,
+                <<>>,
+                [{<<"Test-Key">>, <<"value">>}],
+                <<>>
+            ),
+            <<"structured@1.0">>,
+            <<"ans104@1.0">>,
+            #{}
+        ),
+    [ItemID] = maps:keys(maps:get(<<"commitments">>, Item)),
+    {ok, _} = hb_cache:write(Item, #{ <<"store">> => LocalStore }),
+    {ok, ReadItem} = hb_cache:read(ItemID, #{ <<"store">> => RemoteStore }),
+    ?assertEqual(Item, hb_cache:ensure_all_loaded(ReadItem)),
+    % A manifest is read as the manifest message, not as its index.
+    Manifest =
+        #{ <<"device">> => <<"manifest@1.0">>, <<"test-key">> => <<"value">> },
+    ?assertEqual(
+        {ok, Manifest},
+        hb_cache:read(
+            hb_util:ok(
+                hb_cache:write(Manifest, #{ <<"store">> => LocalStore })
             ),
             #{ <<"store">> => RemoteStore }
         )
