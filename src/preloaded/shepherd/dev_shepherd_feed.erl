@@ -45,7 +45,9 @@
 
 %% @doc Rebuild the node's hooks from the defaults and its own hooks, with the
 %% feed's sources appended and the batching process started when
-%% `shepherd-feed-url' is set.
+%% `shepherd-feed-url' is set. The batching process is started from `Opts',
+%% which is the node message in the `start' hook: a request can also call
+%% `install', with a body of its own.
 install(_Base, Req = #{ <<"body">> := NodeMsg }, Opts) ->
     Defaults =
         hb_maps:get(<<"on">>, hb_opts:default_message_with_env(), #{}, Opts),
@@ -55,7 +57,7 @@ install(_Base, Req = #{ <<"body">> := NodeMsg }, Opts) ->
         case hb_maps:is_key(<<"shepherd-feed-url">>, NodeMsg, Opts) of
             false -> [];
             true ->
-                batcher(NodeMsg),
+                batcher(Opts),
                 [
                     {<<"response">>, <<"upload">>},
                     {<<"cache-write">>, <<"copycat">>}
@@ -74,13 +76,14 @@ add_source({Hook, Path}, On) ->
     end.
 
 %% @doc Report the item that a `response' hook request shows the bundler
-%% accepted.
+%% accepted. As for `copycat', only the kernel's hook is served.
 upload(_Base, Req, Opts) ->
     guard(
         fun() ->
             Request = hb_maps:get(<<"request">>, Req, #{}, Opts),
             Res = hb_maps:get(<<"body">>, Req, #{}, Opts),
-            case is_upload(Request, Res, Opts) of
+            Caller = hb_private:get(<<"hook-caller">>, Req, Opts),
+            case Caller =:= <<"kernel">> andalso is_upload(Request, Res, Opts) of
                 true ->
                     ID = hb_maps:get(<<"id">>, Res, undefined, Opts),
                     cast({upload, ID}, Opts);
@@ -718,6 +721,84 @@ install_without_url_test() ->
             ?assertEqual(hb_hook:find(Hook, Defaults), hb_hook:find(Hook, Live))
         end,
         [<<"request">>, <<"response">>, <<"cache-write">>]
+    ).
+
+%% @doc The start hook's `install' starts the node's batching process, and a
+%% request that calls `install' with a feed URL and directory of its own,
+%% including the node's own directory under another name, starts none.
+install_request_test() ->
+    Receiver = start_receiver(),
+    Dir = test_dir(),
+    Node = feed_node(Receiver, hb_test_utils:test_store(), Dir),
+    ?assert(is_pid(hb_name:lookup({shepherd_feed, hb_util:list(Dir)}))),
+    lists:foreach(
+        fun(RequestDir) ->
+            hb_http:post(
+                Node,
+                #{
+                    <<"path">> => <<"/~shepherd-feed@1.0/install">>,
+                    <<"body">> =>
+                        #{
+                            <<"shepherd-feed-url">> =>
+                                <<Receiver/binary, "elsewhere">>,
+                            <<"shepherd-feed-dir">> => RequestDir
+                        }
+                },
+                #{}
+            ),
+            ?assertEqual(
+                undefined,
+                hb_name:lookup({shepherd_feed, hb_util:list(RequestDir)})
+            )
+        end,
+        [<<Dir/binary, "/">>, test_dir()]
+    ).
+
+%% @doc A request that calls `upload' as though the bundler had accepted an
+%% item in the node's cache is not reported: only the `response' hook is.
+upload_request_test() ->
+    Receiver = start_receiver(),
+    Store = hb_test_utils:test_store(),
+    Node = feed_node(Receiver, Store, test_dir()),
+    ItemOpts = #{ <<"priv-wallet">> => ar_wallet:new(), <<"store">> => Store },
+    Item = hb_message:commit(#{ <<"a">> => <<"1">> }, ItemOpts, <<"ans104@1.0">>),
+    {ok, _} = hb_cache:write(Item, ItemOpts),
+    hb_http:post(
+        Node,
+        #{
+            <<"path">> => <<"/~shepherd-feed@1.0/upload">>,
+            <<"request">> => #{ <<"path">> => <<"/~bundler@1.0/tx">> },
+            <<"body">> =>
+                #{
+                    <<"id">> => hb_message:id(Item, signed, ItemOpts),
+                    <<"timestamp">> => <<"1">>
+                }
+        },
+        #{}
+    ),
+    ?assertEqual(
+        timeout,
+        receive {received, _} -> received after 3 * ?FLUSH_MS -> timeout end
+    ).
+
+%% @doc Start a node whose `install' start hook sets up the feed to a
+%% receiver, with a store and page directory.
+feed_node(Receiver, Store, Dir) ->
+    hb_http_server:start_node(
+        #{
+            <<"priv-wallet">> => ar_wallet:new(),
+            <<"store">> => Store,
+            <<"on">> =>
+                #{
+                    <<"start">> =>
+                        #{
+                            <<"device">> => <<"shepherd-feed@1.0">>,
+                            <<"path">> => <<"install">>
+                        }
+                },
+            <<"shepherd-feed-url">> => <<Receiver/binary, "feed">>,
+            <<"shepherd-feed-dir">> => Dir
+        }
     ).
 
 %% @doc Through the `copycat' source, an item written at a weave offset is
